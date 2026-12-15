@@ -298,7 +298,7 @@ class PolymodHandler
     var scriptVersionMin:String = haxe.macro.Compiler.getDefine('funkin_script_min');
     var rule:String = '>=$scriptVersionMin <=$scriptVersion';
     trace('Accepting cppia scripts stamped $rule');
-    polymod.hscript._internal.PolymodCppiaClassReference.acceptedVersions = rule;
+    polymod.hscript._internal.types.reference.PolymodCppiaClassReference.acceptedVersions = rule;
     #end
 
     funkin.assets.FunkinAssetCache.instance.clearCoreAssetCache();
@@ -523,7 +523,13 @@ class PolymodHandler
 
     // `polymod.patch.Patches`
     // Stop mods from being able to clear all patches, run arbitrary patches, or register their own declared patches.
-    Polymod.blacklistStaticFields(polymod.patch.Patches, ['clear', 'run', 'registerDeclared', 'setLoadOrder', 'unpatchAll']);
+    Polymod.blacklistStaticFields(polymod.patch.Patches, [
+      'clear',
+      'run',
+      'registerDeclared',
+      'setLoadOrder',
+      'unpatchAll'
+    ]);
 
     // `Sys`
     // Sys.command() can run malicious processes
@@ -787,7 +793,10 @@ class PolymodHandler
     Polymod.blacklistStaticFields(openfl.utils.AssetLibrary, FILE_LOADERS);
 
     // `lime.utils.Bytes` and `openfl.utils.ByteArray` are abstracts, so the fields live on their implementation classes.
-    for (implName in ['lime.utils._Bytes.Bytes_Impl_', 'openfl.utils._ByteArray.ByteArray_Impl_'])
+    for (implName in [
+      'lime.utils._Bytes.Bytes_Impl_',
+      'openfl.utils._ByteArray.ByteArray_Impl_'
+    ])
     {
       var impl:Null<Class<Dynamic>> = Type.resolveClass(implName);
       if (impl != null) Polymod.blacklistStaticFields(impl, FILE_LOADERS);
@@ -815,7 +824,7 @@ class PolymodHandler
     Polymod.blacklistImport('funkin.external.android.JNIUtil');
 
     // Blacklists accessing the interp for polymod hscript
-    Polymod.blacklistInstanceFields(polymod.hscript._internal.PolymodScriptClass.PolymodScriptClass, ['_interp']);
+    Polymod.blacklistInstanceFields(polymod.hscript._internal.types.PolymodScriptClass, ['_interp']);
 
     Polymod.blacklistDynamicFieldNames([
       'openURL',

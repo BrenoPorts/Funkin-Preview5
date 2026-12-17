@@ -21,7 +21,21 @@ defaults:
 env:
   HAXE_VERSION: 4.3.7
   CACHE_VERSION: v1
-  OPTIMIZE_FLAGS: --spritemaps --trim --repack --audio --audio-quality 5 --json --video --remove-junk
+  OPTIMIZE_FLAGS: >-
+    --spritemaps
+    --trim
+    --repack
+    --audio
+    --audio-quality 5
+    --audio-rule */voices*=4
+    --json
+    --video
+    --remove-junk
+    --level 4
+    --compression 12
+    --zopfli-limit 16384
+    --astc-config astc-compression-data.json
+  ASTC_FLAGS: --target-psnr 30 --min-gain 1 --min-block 6
   BUILD_FLAGS: >-
     -DGITHUB_BUILD
     -DNO_FEATURE_STACK_TRACE
@@ -45,7 +59,7 @@ jobs:
           ASTC_REF=$(jq -r '.dependencies[] | select(.name == "astc-compressor") | .ref' hmm.json)
           ASTC_URL=$(jq -r '.dependencies[] | select(.name == "astc-compressor") | .url' hmm.json)
           ASSETS_REF=$(git rev-parse HEAD:assets)
-          DIGEST=$( (cat tools/optimize_assets.py astc-compression-data.json; echo "$OPTIMIZE_FLAGS $ASTC_REF $ASSETS_REF") | sha256sum | cut -d ' ' -f 1)
+          DIGEST=$( (cat tools/optimize_assets.py tools/astc_textures.py astc-compression-data.json; echo "$OPTIMIZE_FLAGS $ASTC_FLAGS $ASTC_REF $ASSETS_REF") | sha256sum | cut -d ' ' -f 1)
           echo "astc-ref=$ASTC_REF" >> "$GITHUB_OUTPUT"
           echo "astc-url=$ASTC_URL" >> "$GITHUB_OUTPUT"
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
@@ -93,12 +107,24 @@ jobs:
           sudo apt-get install -y -qq ffmpeg
           haxelib --never git astc-compressor "${{ steps.digest.outputs.astc-url }}" "${{ steps.digest.outputs.astc-ref }}"
 
+      - name: Test optimizer
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
+
       - name: Optimize assets
         id: optimize
         if: steps.bundle.outputs.cache-hit != 'true'
-        run: python3 tools/optimize_assets.py assets $OPTIMIZE_FLAGS --report optimize-report.json --no-cache --store .asset-store --prune
+        run: |
+          set -f
+          python3 tools/optimize_assets.py assets $OPTIMIZE_FLAGS --report optimize-report.json --no-cache --store .asset-store --prune
 
       - name: Compress ASTC textures
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          ENCODER="$(haxelib libpath astc-compressor)/plugins/Linux/x64/astcenc-sse2"
+          python3 tools/astc_textures.py --encoder "$ENCODER" $ASTC_FLAGS --report astc-report.json || echo "::warning::Adaptive ASTC failed, using the default compressor"
+
+      - name: Verify ASTC textures
         if: steps.bundle.outputs.cache-hit != 'true'
         run: haxelib run astc-compressor compress-from-json -json ./astc-compression-data.json
 
@@ -117,7 +143,17 @@ jobs:
           {
             echo "| Type | Files | Before (MB) | After (MB) |"
             echo "| --- | --- | --- | --- |"
-            jq -r 'to_entries[] | "| \(.key) | \(.value.files // "") | \(.value.before / 1048576 | floor) | \(.value.after / 1048576 | floor) |"' optimize-report.json
+            jq -r 'to_entries[] | select(.value | type == "object") | "| \(.key) | \(.value.files // "") | \(.value.before / 1048576 | floor) | \(.value.after / 1048576 | floor) |"' optimize-report.json
+            echo
+            echo "| Biggest savings | Before (KB) | After (KB) |"
+            echo "| --- | --- | --- |"
+            jq -r '.top[] | "| \(.path) | \(.before / 1024 | floor) | \(.after / 1024 | floor) |"' optimize-report.json
+            if [ -f astc-report.json ]; then
+              echo
+              echo "| ASTC textures | Reused | Refined | Failed | Raw (MB) | Default blocks (MB) | Final (MB) |"
+              echo "| --- | --- | --- | --- | --- | --- | --- |"
+              jq -r '"| \(.textures) | \(.reused) | \(.refined) | \(.failed) | \(.raw / 1048576 | floor) | \(.base / 1048576 | floor) | \(.final / 1048576 | floor) |"' astc-report.json
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           FAILED=$(jq -r '.total.failed' optimize-report.json)
           if [ "$FAILED" != "0" ]; then
@@ -126,7 +162,7 @@ jobs:
 
       - name: Pack assets
         if: steps.bundle.outputs.cache-hit != 'true'
-        run: tar --exclude=assets/.git -cf mobile-assets.tar assets astc-textures
+        run: tar --exclude=assets/.git -cf mobile-assets.tar assets astc-textures astc-compression-data.json
 
       - name: Save finished assets
         if: steps.bundle.outputs.cache-hit != 'true'

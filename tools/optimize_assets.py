@@ -18,6 +18,8 @@ try:
 except ImportError:
     sys.exit("Missing dependencies, run: pip install pillow numpy pyoxipng")
 
+from astc_textures import AstcRules
+
 try:
     import oxipng
 except ImportError:
@@ -28,7 +30,7 @@ try:
 except ImportError:
     imagequant = None
 
-VERSION = "10"
+VERSION = "11"
 CACHE_NAME = ".asset_cache.json"
 SUBTEXTURE = re.compile(r"<SubTexture\b[^>]*>")
 NUMBER = r'(\b{}\s*=\s*")(-?\d+(?:\.\d+)?)(")'
@@ -178,23 +180,30 @@ class Skyline:
         return x, y
 
 
-def skyline_pack(sizes, order, width, limit):
+def padded(size, block):
+    width = size[0] + PADDING
+    height = size[1] + PADDING
+    if block is None:
+        return width, height
+    return -(-width // block[0]) * block[0], -(-height // block[1]) * block[1]
+
+
+def skyline_pack(sizes, order, width, limit, block=None):
     skyline = Skyline(width)
     spots = [None] * len(sizes)
     for i in order:
-        spot = skyline.place(sizes[i][0] + PADDING, sizes[i][1] + PADDING)
+        spot = skyline.place(*padded(sizes[i], block))
         if spot is None or skyline.height > limit:
             return None
         spots[i] = spot
     return spots
 
 
-def maxrects_pack(sizes, order, width, limit):
+def maxrects_pack(sizes, order, width, limit, block=None):
     free = [(0, 0, width, limit)]
     spots = [None] * len(sizes)
     for i in order:
-        w = sizes[i][0] + PADDING
-        h = sizes[i][1] + PADDING
+        w, h = padded(sizes[i], block)
         best = None
         for fx, fy, fw, fh in free:
             if w <= fw and h <= fh:
@@ -232,7 +241,7 @@ def maxrects_pack(sizes, order, width, limit):
     return spots
 
 
-def pack(sizes, widths, limit, side_limit):
+def pack(sizes, widths, limit, side_limit, block=None):
     orders = [
         sorted(range(len(sizes)), key=lambda i: (-sizes[i][1], -sizes[i][0])),
         sorted(range(len(sizes)), key=lambda i: (-(sizes[i][0] * sizes[i][1]), -sizes[i][1])),
@@ -246,7 +255,7 @@ def pack(sizes, widths, limit, side_limit):
                 attempts.append((maxrects_pack, order, width))
     best = None
     for packer, order, width in attempts:
-        spots = packer(sizes, order, width, limit)
+        spots = packer(sizes, order, width, limit, block)
         if spots is None:
             continue
         used_width = max(spots[i][0] + sizes[i][0] for i in range(len(sizes)))
@@ -258,7 +267,7 @@ def pack(sizes, widths, limit, side_limit):
     return best
 
 
-def repack_atlas(pixels, xml_text, frames, limit, target):
+def repack_atlas(pixels, xml_text, frames, limit, target, block=None):
     height, width = pixels.shape[:2]
     unique = {}
     regions = []
@@ -279,8 +288,8 @@ def repack_atlas(pixels, xml_text, frames, limit, target):
         placements[key] = (unique[digest], left, top)
 
     sizes = [(r.shape[1], r.shape[0]) for r in regions]
-    area = sum((w + PADDING) * (h + PADDING) for w, h in sizes)
-    widest = max(w for w, _ in sizes) + PADDING
+    area = sum(w * h for w, h in (padded(size, block) for size in sizes))
+    widest = max(padded(size, block)[0] for size in sizes)
     side = max(widest, int(area ** 0.5))
     factors = (0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0)
     widths = {min(limit, max(widest, int(side * f))) for f in factors} | {min(limit, max(widest, width))}
@@ -288,13 +297,13 @@ def repack_atlas(pixels, xml_text, frames, limit, target):
     scale = 1.0
     side_limit = min(limit, target) if target > 0 else limit
     if widest <= side_limit:
-        packed = pack(sizes, sorted(w for w in widths | {side_limit} if w <= side_limit), side_limit, side_limit)
+        packed = pack(sizes, sorted(w for w in widths | {side_limit} if w <= side_limit), side_limit, side_limit, block)
         if packed is not None and max(packed[1], packed[2]) > side_limit:
             packed = None
     if packed is None and target > 0:
         scale = min(1.0, target / max(width, height))
         side_limit = int(target / scale)
-        packed = pack(sizes, sorted(widths | {max(widest, min(limit, side_limit))}), limit, side_limit)
+        packed = pack(sizes, sorted(widths | {max(widest, min(limit, side_limit))}), limit, side_limit, block)
     if packed is None:
         return None
     _, new_width, new_height, spots = packed
@@ -415,6 +424,16 @@ def encode_safe(pixels):
     return buffer.getvalue()
 
 
+def encode_fast(pixels):
+    buffer = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(pixels), "RGBA" if pixels.shape[2] == 4 else "RGB").save(buffer, "PNG", compress_level=1)
+    return buffer.getvalue()
+
+
+def astc_block(path, options):
+    return options.astc.block_for(path) if options.astc is not None else None
+
+
 def encode(pixels, options):
     data = encode_oxipng(pixels, options) if oxipng is not None else encode_pillow(pixels)
     if decodes_to(data, pixels):
@@ -449,11 +468,11 @@ def quantize(pixels, options):
 
 
 def settings_of(options):
-    return f"{VERSION}:{imagequant is not None}:{options.trim}:{options.repack}:{options.area_ratio}:{options.size_growth}:{options.quantize}:{options.colors}:{options.min_psnr}:{options.level}:{options.compression}:{options.zopfli_limit}:{options.zopfli_iterations}:{options.max_size}:{oxipng is not None}"
+    return f"{VERSION}:{imagequant is not None}:{options.trim}:{options.repack}:{options.area_ratio}:{options.size_growth}:{options.quantize}:{options.colors}:{options.min_psnr}:{options.level}:{options.compression}:{options.zopfli_limit}:{options.zopfli_iterations}:{options.max_size}:{options.atlas_limit}:{oxipng is not None}"
 
 
 def store_key(path, xml_path, options, grid=False):
-    digest = hashlib.sha1(f"{settings_of(options)}:{grid}".encode())
+    digest = hashlib.sha1(f"{settings_of(options)}:{grid}:{astc_block(path, options)}:{is_spritemap_png(path)}".encode())
     with open(path, "rb") as handle:
         digest.update(handle.read())
     if os.path.exists(xml_path):
@@ -504,9 +523,11 @@ def optimize(path, options, grid):
     return result[0], result[1], result[2], result[3], None, False, result[5], result[6]
 
 
-def choose_layout(pixels, candidates, file_size, options):
+def choose_layout(pixels, candidates, file_size, options, block=None):
     if not candidates:
         return None
+    if block is not None:
+        return min(candidates, key=lambda item: item[0][0].shape[0] * item[0][0].shape[1])
     oversized = max(pixels.shape[:2]) > options.atlas_limit
     for result, label in candidates:
         if oversized and max(result[0].shape[:2]) <= options.atlas_limit:
@@ -531,6 +552,7 @@ def optimize_file(path, xml_path, options, grid):
     new_xml = None
     notes = []
     scale = 1.0
+    block = astc_block(path, options)
 
     with Image.open(path) as source:
         source.load()
@@ -552,14 +574,16 @@ def optimize_file(path, xml_path, options, grid):
         if frames:
             candidates = []
             if options.repack:
-                result = repack_atlas(pixels, xml_text, frames, options.atlas_limit, options.max_size)
+                result = repack_atlas(pixels, xml_text, frames, options.atlas_limit, options.max_size, block)
+                if result is None and block is not None:
+                    result = repack_atlas(pixels, xml_text, frames, options.atlas_limit, options.max_size)
                 if result is not None:
                     candidates.append((result, "repacked"))
             if options.trim:
                 result = trim_atlas(pixels, xml_text, frames)
                 if result is not None:
                     candidates.append((result, "trimmed"))
-            chosen = choose_layout(pixels, candidates, file_size, options)
+            chosen = choose_layout(pixels, candidates, file_size, options, block)
             if chosen is not None:
                 result, label = chosen
                 notes.append(f"{label} {pixels.shape[1]}x{pixels.shape[0]} -> {result[0].shape[1]}x{result[0].shape[0]}")
@@ -584,11 +608,17 @@ def optimize_file(path, xml_path, options, grid):
         notes.append(f"scaled to {target[0]}x{target[1]}")
 
     pixels = clean_alpha(pixels)
-    if options.quantize and pixels.shape[2] == 4:
+    if options.quantize and pixels.shape[2] == 4 and block is None:
         pixels = quantize(pixels, options)
 
-    best = encode(pixels, options)
     changed_layout = new_xml is not None or original_size is not None
+    if block is None:
+        best = encode(pixels, options)
+    elif changed_layout:
+        best = encode_fast(pixels)
+    else:
+        with open(path, "rb") as handle:
+            best = handle.read()
 
     xml_output = None
     if xml_text is not None and SUBTEXTURE.search(xml_text):
@@ -630,7 +660,7 @@ def single_store_key(path, kind, settings):
 
 def run_single(kind, path, options, worker):
     before = os.path.getsize(path)
-    settings = kind_settings(kind, options)
+    settings = kind_settings(kind, options, path)
     if options.store and not options.dry_run:
         key = single_store_key(path, kind, settings)
         folder = os.path.join(options.store, key[:2], key)
@@ -689,6 +719,7 @@ def probe_audio(path):
         "channels": int(stream.get("channels") or 0),
         "rate": int(stream.get("sample_rate") or 0),
         "bitrate": int(float(bitrate)) // 1000,
+        "duration": float(fmt.get("duration") or 0),
     }
 
 
@@ -728,6 +759,21 @@ def is_fake_stereo(path, threshold):
     return mid > 0 and 10 * np.log10(mid / side) >= threshold
 
 
+def audio_quality(path, options):
+    relative = path.replace("\\", "/").lower()
+    for pattern, quality in options.audio_rules:
+        if fnmatch.fnmatch(relative, pattern):
+            return quality
+    return options.audio_quality
+
+
+def parse_audio_rule(value):
+    pattern, separator, quality = value.rpartition("=")
+    if not separator or not quality.isdigit() or int(quality) not in AUDIO_BITRATES:
+        raise argparse.ArgumentTypeError(f"expected PATTERN=QUALITY with a quality from 3 to 8, got {value}")
+    return pattern.lower(), int(quality)
+
+
 def audio_note(mono, resample, options):
     notes = []
     if mono:
@@ -746,7 +792,8 @@ def optimize_audio(path, options):
     mono = options.audio_mono and info["channels"] == 2 and is_fake_stereo(path, options.mono_threshold)
     channels = 1 if mono else info["channels"]
     resample = options.audio_rate > 0 and info["rate"] > options.audio_rate
-    target = AUDIO_BITRATES.get(options.audio_quality, 192)
+    quality = audio_quality(path, options)
+    target = AUDIO_BITRATES.get(quality, 192)
     if channels == 1:
         target = int(target * 0.6)
     if not mono and not resample and info["bitrate"] and info["bitrate"] <= target * 1.15:
@@ -755,7 +802,7 @@ def optimize_audio(path, options):
     handle, temp_path = tempfile.mkstemp(suffix=".ogg", dir=os.path.dirname(path))
     os.close(handle)
     try:
-        command = ["ffmpeg", "-v", "error", "-y", "-i", path, "-map", "0:a:0", "-map_metadata", "-1", "-c:a", "libvorbis", "-q:a", str(options.audio_quality)]
+        command = ["ffmpeg", "-v", "error", "-y", "-i", path, "-map", "0:a:0", "-map_metadata", "-1", "-c:a", "libvorbis", "-q:a", str(quality)]
         if mono:
             command += ["-ac", "1"]
         if resample:
@@ -764,6 +811,8 @@ def optimize_audio(path, options):
         after = os.path.getsize(temp_path)
         if after >= before * 0.9:
             return before, False, ""
+        if abs(probe_audio(temp_path)["duration"] - info["duration"]) > options.audio_tolerance:
+            return before, False, "kept, the new file has another duration"
         if options.dry_run:
             return after, True, audio_note(mono, resample, options)
         os.replace(temp_path, path)
@@ -922,12 +971,11 @@ def read_spritemap_sprites(maps):
     return entries
 
 
-def pack_spritemap_bins(sizes, limit):
+def pack_spritemap_bins(sizes, limit, block=None):
     order = sorted(range(len(sizes)), key=lambda i: (-sizes[i][1], -sizes[i][0]))
     bins = []
     for i in order:
-        w = sizes[i][0] + PADDING
-        h = sizes[i][1] + PADDING
+        w, h = padded(sizes[i], block)
         if w > limit or h > limit:
             return None
         placed = False
@@ -945,12 +993,12 @@ def pack_spritemap_bins(sizes, limit):
     result = []
     for skyline, members in bins:
         sub = [sizes[i] for i in members]
-        area = sum((w + PADDING) * (h + PADDING) for w, h in sub)
-        widest = max(w for w, _ in sub) + PADDING
+        area = sum(w * h for w, h in (padded(size, block) for size in sub))
+        widest = max(padded(size, block)[0] for size in sub)
         side = max(widest, int(area ** 0.5))
         factors = (0.6, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0)
         widths = sorted({min(limit, max(widest, int(side * f))) for f in factors} | {limit})
-        packed = pack(sub, widths, limit, limit)
+        packed = pack(sub, widths, limit, limit, block)
         if packed is None or packed[1] > limit or packed[2] > limit:
             return None
         result.append((members, packed[1], packed[2], packed[3]))
@@ -985,12 +1033,18 @@ def optimize_spritemaps(folder, options):
 
     limit = options.spritemap_limit
     sizes = [(r.shape[1], r.shape[0]) for r in regions]
-    bins = pack_spritemap_bins(sizes, limit)
+    block = astc_block(maps[0][2], options)
+    bins = None
+    for attempt in (block, None) if block is not None else (None,):
+        bins = pack_spritemap_bins(sizes, limit, attempt)
+        if bins is None:
+            continue
+        new_area = sum(w * h for _, w, h, _ in bins)
+        if old_side <= limit and new_area >= old_area * 0.97:
+            bins = None
+            continue
+        break
     if bins is None:
-        return before, before, False, ""
-
-    new_area = sum(w * h for _, w, h, _ in bins)
-    if old_side <= limit and new_area >= old_area * 0.97:
         return before, before, False, ""
 
     location = {}
@@ -1029,7 +1083,13 @@ def optimize_spritemaps(folder, options):
         if copy.shape != region.shape or not np.array_equal(copy, region):
             return before, before, False, ""
 
-    encoded = [(number, data, encode(quantize(atlas, options) if options.quantize else atlas, options)) for number, data, atlas in outputs]
+    encoded = []
+    for number, data, atlas in outputs:
+        if astc_block(os.path.join(folder, f"spritemap{number}.png"), options) is not None:
+            png = encode_fast(atlas)
+        else:
+            png = encode(quantize(atlas, options) if options.quantize else atlas, options)
+        encoded.append((number, data, png))
     after = sum(len(data) + len(png) for _, data, png in encoded)
     note = f"{len(maps)} -> {len(encoded)} spritemaps, area {old_area // 1000}k -> {new_area // 1000}k px"
     if options.dry_run:
@@ -1046,7 +1106,7 @@ def optimize_spritemaps(folder, options):
 
 
 def spritemap_store_key(folder, options):
-    digest = hashlib.sha1(f"spritemap:{VERSION}:{options.spritemap_limit}:{options.level}:{options.compression}:{oxipng is not None}:{imagequant is not None}:{options.quantize}:{options.colors}:{options.min_psnr}".encode())
+    digest = hashlib.sha1(f"spritemap:{VERSION}:{options.spritemap_limit}:{options.level}:{options.compression}:{oxipng is not None}:{imagequant is not None}:{options.quantize}:{options.colors}:{options.min_psnr}:{astc_block(os.path.join(folder, "spritemap1.png"), options)}:{astc_block(os.path.join(folder, "spritemap2.png"), options)}".encode())
     for name in spritemap_files(folder):
         digest.update(name.encode())
         with open(os.path.join(folder, name), "rb") as handle:
@@ -1097,16 +1157,16 @@ def collect_animate(roots, excludes):
     return sorted(folders)
 
 
-def kind_settings(kind, options):
+def kind_settings(kind, options, path=""):
     if kind == "xml":
         return f"xml:{VERSION}"
     if kind == "video":
         return f"video:{VERSION}:{options.video_crf}:{options.video_bitrate}:{options.video_width}x{options.video_height}"
     if kind == "audio":
-        return f"audio:{VERSION}:{options.audio_quality}:{options.audio_mono}:{options.mono_threshold}:{options.audio_rate}"
+        return f"audio:{VERSION}:{audio_quality(path, options)}:{options.audio_tolerance}:{options.audio_mono}:{options.mono_threshold}:{options.audio_rate}"
     if kind == "json":
         return f"json:{VERSION}"
-    return settings_of(options)
+    return f"{settings_of(options)}:{astc_block(path, options) if path else None}"
 
 
 def optimize_job(kind, path, options, grid):
@@ -1303,6 +1363,10 @@ def main():
     parser.add_argument("--mono-threshold", type=float, default=40.0, help="Turn stereo audio into mono when the difference between channels is this many dB quieter than the sound, 0 only merges identical channels")
     parser.add_argument("--audio-rate", type=int, default=44100, help="Resample audio with a higher sample rate down to this, 0 keeps it")
     parser.add_argument("--no-audio-mono", dest="audio_mono", action="store_false", help="Keep stereo files whose channels are identical")
+    parser.add_argument("--audio-rule", dest="audio_rules", action="append", default=[], type=parse_audio_rule, help="PATTERN=QUALITY, uses another Vorbis quality for matching files, can be repeated")
+    parser.add_argument("--audio-tolerance", type=float, default=0.02, help="Biggest duration change in seconds accepted after re-encoding audio")
+    parser.add_argument("--astc-config", help="ASTC settings of the game, textures listed there are packed on block borders instead of being squeezed as PNG")
+    parser.add_argument("--top", type=int, default=15, help="Biggest savings listed in --report")
     parser.add_argument("--json", action="store_true", help="Minify JSON data files")
     parser.add_argument("--video", action="store_true", help="Re-encode MP4 videos that are bigger or heavier than needed")
     parser.add_argument("--video-crf", type=int, default=23, help="H.264 quality used by --video, lower is better")
@@ -1311,6 +1375,7 @@ def main():
     parser.add_argument("--video-height", type=int, default=720, help="Biggest video height kept by --video")
     parser.add_argument("--verbose", action="store_true", help="Print every optimized file")
     options = parser.parse_args()
+    options.astc = AstcRules.load(options.astc_config) if options.astc_config else None
 
     if options.fast:
         options.level, options.compression = 1, 6
@@ -1333,6 +1398,7 @@ def main():
     cache = {} if options.no_cache else load_cache(options.cache)
 
     used_keys = set()
+    savings = []
     per_kind = {}
     rewritten = set()
     if options.spritemaps:
@@ -1349,6 +1415,7 @@ def main():
                     continue
                 if key is not None:
                     used_keys.add(key)
+                savings.append((before - after, folder, before, after))
                 stats = per_kind.setdefault("spritemap", [0, 0, 0])
                 stats[0] += before
                 stats[1] += after
@@ -1378,7 +1445,7 @@ def main():
     pending = []
     for kind, path in work:
         entry = cache.get(path.replace("\\", "/"))
-        if entry and entry.get("settings") == kind_settings(kind, options) and entry.get("hash") == file_hash(path):
+        if entry and entry.get("settings") == kind_settings(kind, options, path) and entry.get("hash") == file_hash(path):
             continue
         pending.append((kind, path))
     pending.sort(key=lambda item: os.path.getsize(item[1]), reverse=True)
@@ -1416,6 +1483,7 @@ def main():
 
             total_before += before
             total_after += after
+            savings.append((before - after, path, before, after))
             stats = per_kind.setdefault(kind, [0, 0, 0])
             stats[0] += before
             stats[1] += after
@@ -1439,7 +1507,7 @@ def main():
                     print(f"[{index}/{len(pending)}] {path} {human(before)} -> {human(after)}{extra}")
 
             if not options.dry_run and not options.no_cache:
-                cache[path.replace("\\", "/")] = {"hash": file_hash(path), "settings": kind_settings(kind, options)}
+                cache[path.replace("\\", "/")] = {"hash": file_hash(path), "settings": kind_settings(kind, options, path)}
 
     if not options.dry_run and not options.no_cache:
         save_cache(options.cache, cache)
@@ -1463,6 +1531,8 @@ def main():
     if options.report and not options.dry_run:
         report = {kind: {"files": count, "before": before, "after": after} for kind, (before, after, count) in per_kind.items()}
         report["total"] = {"before": total_before, "after": total_after, "failed": failed, "seconds": round(time.time() - started, 1)}
+        savings.sort(key=lambda item: (-item[0], item[1]))
+        report["top"] = [{"path": path, "before": before, "after": after} for saved, path, before, after in savings[:options.top] if saved > 0]
         with open(options.report, "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=1, sort_keys=True)
 

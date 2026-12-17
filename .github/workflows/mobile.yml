@@ -1,0 +1,499 @@
+name: Mobile Build
+
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  HAXE_VERSION: 4.3.7
+  CACHE_VERSION: v1
+  OPTIMIZE_FLAGS: --spritemaps --trim --repack --audio --audio-quality 5 --json --video --remove-junk
+  BUILD_FLAGS: >-
+    -DGITHUB_BUILD
+    -DNO_FEATURE_STACK_TRACE
+    -DNO_FEATURE_MOBILE_ADVERTISEMENTS
+    -DNO_FEATURE_MOBILE_IAP
+    -DNO_FEATURE_MOBILE_IAR
+    -DNO_FEATURE_MOBILE_AGESIGNALS
+
+jobs:
+  assets:
+    name: Assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compute asset digest
+        id: digest
+        run: |
+          ASTC_REF=$(jq -r '.dependencies[] | select(.name == "astc-compressor") | .ref' hmm.json)
+          ASTC_URL=$(jq -r '.dependencies[] | select(.name == "astc-compressor") | .url' hmm.json)
+          ASSETS_REF=$(git rev-parse HEAD:assets)
+          DIGEST=$( (cat tools/optimize_assets.py astc-compression-data.json; echo "$OPTIMIZE_FLAGS $ASTC_REF $ASSETS_REF") | sha256sum | cut -d ' ' -f 1)
+          echo "astc-ref=$ASTC_REF" >> "$GITHUB_OUTPUT"
+          echo "astc-url=$ASTC_URL" >> "$GITHUB_OUTPUT"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Restore finished assets
+        id: bundle
+        uses: actions/cache/restore@v6
+        with:
+          path: mobile-assets.tar
+          key: mobile-assets-${{ env.CACHE_VERSION }}-${{ steps.digest.outputs.digest }}
+
+      - name: Restore asset store
+        if: steps.bundle.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .asset-store
+            astc-textures
+          key: asset-store-${{ env.CACHE_VERSION }}-${{ steps.digest.outputs.digest }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            asset-store-${{ env.CACHE_VERSION }}-${{ steps.digest.outputs.digest }}-
+            asset-store-${{ env.CACHE_VERSION }}-
+
+      - name: Download assets
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: git submodule update --init --depth 1 assets
+
+      - name: Setup Python
+        if: steps.bundle.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Setup Haxe
+        if: steps.bundle.outputs.cache-hit != 'true'
+        uses: krdlab/setup-haxe@v2
+        with:
+          haxe-version: ${{ env.HAXE_VERSION }}
+
+      - name: Install asset tools
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          pip install --quiet pillow numpy pyoxipng
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          haxelib --never git astc-compressor "${{ steps.digest.outputs.astc-url }}" "${{ steps.digest.outputs.astc-ref }}"
+
+      - name: Optimize assets
+        id: optimize
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: python3 tools/optimize_assets.py assets $OPTIMIZE_FLAGS --report optimize-report.json --no-cache --store .asset-store --prune
+
+      - name: Compress ASTC textures
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: haxelib run astc-compressor compress-from-json -json ./astc-compression-data.json
+
+      - name: Save asset store
+        if: always() && (steps.optimize.outcome == 'success' || steps.optimize.outcome == 'failure' || steps.optimize.outcome == 'cancelled')
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .asset-store
+            astc-textures
+          key: asset-store-${{ env.CACHE_VERSION }}-${{ steps.digest.outputs.digest }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Write summary
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          {
+            echo "| Type | Files | Before (MB) | After (MB) |"
+            echo "| --- | --- | --- | --- |"
+            jq -r 'to_entries[] | "| \(.key) | \(.value.files // "") | \(.value.before / 1048576 | floor) | \(.value.after / 1048576 | floor) |"' optimize-report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          FAILED=$(jq -r '.total.failed' optimize-report.json)
+          if [ "$FAILED" != "0" ]; then
+            echo "::warning::$FAILED assets could not be optimized and kept their original files"
+          fi
+
+      - name: Pack assets
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: tar --exclude=assets/.git -cf mobile-assets.tar assets astc-textures
+
+      - name: Save finished assets
+        if: steps.bundle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: mobile-assets.tar
+          key: ${{ steps.bundle.outputs.cache-primary-key }}
+
+      - name: Share assets with the builds
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-assets
+          path: mobile-assets.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  android:
+    name: Android
+    needs: assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      HXCPP_COMPILE_CACHE: ${{ github.workspace }}/.hxcpp_cache
+      HXCPP_CACHE_MB: 3072
+      NDK_VERSION: 29.0.14206865
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download art
+        run: git submodule update --init --depth 1 art
+
+      - name: Read dependency refs
+        id: refs
+        run: echo "lime=$(jq -r '[.dependencies[] | select(.name == "lime" or .name == "hxcpp") | .ref[0:12]] | join("-")' hmm.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        run: |
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;$NDK_VERSION" > /dev/null
+          {
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION"
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION"
+            echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION"
+          } >> "$GITHUB_ENV"
+
+      - name: Setup Haxe
+        uses: krdlab/setup-haxe@v2
+        with:
+          haxe-version: ${{ env.HAXE_VERSION }}
+
+      - name: Setup haxelib
+        run: |
+          haxelib --never --global install haxelib 4.1.0
+          haxelib --global set haxelib 4.1.0
+          haxelib --never --global git haxelib https://github.com/FunkinCrew/haxelib.git funkin-patches --skip-dependencies
+          haxelib --never --global git hmm https://github.com/FunkinCrew/hmm funkin-patches
+          haxelib --never newrepo
+
+      - name: Restore haxelib cache
+        id: cache-haxelib
+        uses: actions/cache/restore@v6
+        with:
+          path: .haxelib
+          key: haxelib-${{ runner.os }}-${{ env.CACHE_VERSION }}-${{ hashFiles('hmm.json') }}
+
+      - name: Install dependencies
+        if: steps.cache-haxelib.outputs.cache-hit != 'true'
+        run: |
+          git config --global advice.detachedHead false
+          haxelib --global run hmm install -q
+          cd .haxelib/hxcpp/git/tools/hxcpp && haxe compile.hxml
+
+      - name: Save haxelib cache
+        if: steps.cache-haxelib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .haxelib
+          key: ${{ steps.cache-haxelib.outputs.cache-primary-key }}
+
+      - name: Restore hxcpp cache
+        id: cache-hxcpp
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.HXCPP_COMPILE_CACHE }}
+          key: hxcpp-android-${{ env.CACHE_VERSION }}-done-${{ hashFiles('source/**', 'project.hxp', 'hmm.json') }}
+          restore-keys: |
+            hxcpp-android-${{ env.CACHE_VERSION }}-
+
+      - name: Restore Lime cache
+        id: cache-lime
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .haxelib/lime/git/ndll/Linux64
+            .haxelib/lime/git/ndll/Android
+          key: lime-android-${{ env.CACHE_VERSION }}-${{ steps.refs.outputs.lime }}-${{ env.NDK_VERSION }}
+
+      - name: Install native dependencies
+        if: steps.cache-lime.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            g++ libgl-dev libgl1-mesa-dev libegl-dev libglu1-mesa-dev libdrm-dev libgbm-dev \
+            libx11-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev libxrandr-dev libxcursor-dev libxss-dev libxt-dev libxtst-dev libxv-dev libxxf86vm-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libdecor-0-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libibus-1.0-dev
+
+      - name: Configure Lime
+        run: |
+          haxelib run lime config ANDROID_SDK "$ANDROID_HOME" -nocffi
+          haxelib run lime config ANDROID_NDK_ROOT "$ANDROID_NDK_ROOT" -nocffi
+          haxelib run lime config JAVA_HOME "$JAVA_HOME" -nocffi
+          haxelib run lime config ANDROID_SETUP true -nocffi
+
+      - name: Rebuild Lime
+        if: steps.cache-lime.outputs.cache-hit != 'true'
+        run: |
+          haxelib run lime rebuild linux -64 -release -nocffi
+          haxelib run lime rebuild android -arm64 -release -nocffi
+
+      - name: Save Lime cache
+        if: steps.cache-lime.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .haxelib/lime/git/ndll/Linux64
+            .haxelib/lime/git/ndll/Android
+          key: ${{ steps.cache-lime.outputs.cache-primary-key }}
+
+      - name: Restore Gradle cache
+        id: cache-gradle
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ env.CACHE_VERSION }}-${{ hashFiles('hmm.json', 'project.hxp') }}
+          restore-keys: |
+            gradle-${{ env.CACHE_VERSION }}-
+
+      - name: Restore keystore
+        uses: actions/cache@v6
+        with:
+          path: ~/.android-ci-keystore
+          key: android-ci-keystore-v1
+
+      - name: Setup keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_ALIAS: ${{ secrets.KEYSTORE_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          API_NG_APP_ID: ${{ secrets.API_NG_APP_ID }}
+          API_NG_ENC_KEY: ${{ secrets.API_NG_ENC_KEY }}
+        run: |
+          mkdir -p ~/.android-ci-keystore
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          else
+            KEYSTORE_PATH="$HOME/.android-ci-keystore/release.keystore"
+            KEYSTORE_ALIAS=funkin
+            KEYSTORE_PASSWORD=android
+            if [ ! -f "$KEYSTORE_PATH" ]; then
+              keytool -genkeypair -keystore "$KEYSTORE_PATH" -alias funkin -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=FNF Preview 5"
+            fi
+          fi
+          {
+            echo "API_NG_APP_ID=$API_NG_APP_ID"
+            echo "API_NG_ENC_KEY=$API_NG_ENC_KEY"
+            echo "KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "KEYSTORE_ALIAS=$KEYSTORE_ALIAS"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+          } > .env
+
+      - name: Download optimized assets
+        uses: actions/download-artifact@v8
+        with:
+          name: mobile-assets
+
+      - name: Unpack optimized assets
+        run: |
+          tar -xf mobile-assets.tar
+          rm mobile-assets.tar
+
+      - name: Build
+        id: build
+        run: haxelib run lime build android -release -arm64 -DEXCLUDE_ARMV7 $BUILD_FLAGS
+
+      - name: Save hxcpp cache
+        if: steps.cache-hxcpp.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.HXCPP_COMPILE_CACHE }}
+          key: ${{ steps.cache-hxcpp.outputs.cache-primary-key }}
+
+      - name: Save partial hxcpp cache
+        if: always() && steps.cache-hxcpp.outputs.cache-hit != 'true' && (steps.build.outcome == 'failure' || steps.build.outcome == 'cancelled')
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.HXCPP_COMPILE_CACHE }}
+          key: hxcpp-android-${{ env.CACHE_VERSION }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save Gradle cache
+        if: steps.cache-gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.cache-gradle.outputs.cache-primary-key }}
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: FNF-Preview5-Android
+          path: export/release/android/bin/app/build/outputs/apk/**/*.apk
+          compression-level: 0
+          if-no-files-found: error
+
+  ios:
+    name: iOS
+    needs: assets
+    runs-on: macos-26
+    timeout-minutes: 300
+    env:
+      HXCPP_COMPILE_CACHE: ${{ github.workspace }}/.hxcpp_cache
+      HXCPP_CACHE_MB: 3072
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download art
+        run: git submodule update --init --depth 1 art
+
+      - name: Read dependency refs
+        id: refs
+        run: |
+          echo "lime=$(jq -r '[.dependencies[] | select(.name == "lime" or .name == "hxcpp") | .ref[0:12]] | join("-")' hmm.json)" >> "$GITHUB_OUTPUT"
+          echo "sdk=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Haxe
+        uses: krdlab/setup-haxe@v2
+        with:
+          haxe-version: ${{ env.HAXE_VERSION }}
+
+      - name: Setup haxelib
+        run: |
+          haxelib --never --global install haxelib 4.1.0
+          haxelib --global set haxelib 4.1.0
+          haxelib --never --global git haxelib https://github.com/FunkinCrew/haxelib.git funkin-patches --skip-dependencies
+          haxelib --never --global git hmm https://github.com/FunkinCrew/hmm funkin-patches
+          haxelib --never newrepo
+
+      - name: Restore haxelib cache
+        id: cache-haxelib
+        uses: actions/cache/restore@v6
+        with:
+          path: .haxelib
+          key: haxelib-${{ runner.os }}-${{ env.CACHE_VERSION }}-${{ hashFiles('hmm.json') }}
+
+      - name: Install dependencies
+        if: steps.cache-haxelib.outputs.cache-hit != 'true'
+        run: |
+          git config --global advice.detachedHead false
+          haxelib --global run hmm install -q
+          cd .haxelib/hxcpp/git/tools/hxcpp && haxe compile.hxml
+
+      - name: Save haxelib cache
+        if: steps.cache-haxelib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .haxelib
+          key: ${{ steps.cache-haxelib.outputs.cache-primary-key }}
+
+      - name: Restore hxcpp cache
+        id: cache-hxcpp
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.HXCPP_COMPILE_CACHE }}
+          key: hxcpp-ios-${{ env.CACHE_VERSION }}-${{ steps.refs.outputs.sdk }}-done-${{ hashFiles('source/**', 'project.hxp', 'hmm.json') }}
+          restore-keys: |
+            hxcpp-ios-${{ env.CACHE_VERSION }}-${{ steps.refs.outputs.sdk }}-
+
+      - name: Restore Lime cache
+        id: cache-lime
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .haxelib/lime/git/ndll/MacArm64
+            .haxelib/lime/git/ndll/iPhone
+          key: lime-ios-${{ env.CACHE_VERSION }}-${{ steps.refs.outputs.lime }}-${{ steps.refs.outputs.sdk }}
+
+      - name: Rebuild Lime
+        if: steps.cache-lime.outputs.cache-hit != 'true'
+        run: |
+          haxelib run lime rebuild mac -arm64 -release -nocffi
+          haxelib run lime rebuild ios -release -nocffi
+
+      - name: Save Lime cache
+        if: steps.cache-lime.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .haxelib/lime/git/ndll/MacArm64
+            .haxelib/lime/git/ndll/iPhone
+          key: ${{ steps.cache-lime.outputs.cache-primary-key }}
+
+      - name: Populate .env
+        env:
+          API_NG_APP_ID: ${{ secrets.API_NG_APP_ID }}
+          API_NG_ENC_KEY: ${{ secrets.API_NG_ENC_KEY }}
+        run: |
+          {
+            echo "API_NG_APP_ID=$API_NG_APP_ID"
+            echo "API_NG_ENC_KEY=$API_NG_ENC_KEY"
+          } > .env
+
+      - name: Download optimized assets
+        uses: actions/download-artifact@v8
+        with:
+          name: mobile-assets
+
+      - name: Unpack optimized assets
+        run: |
+          tar -xf mobile-assets.tar
+          rm mobile-assets.tar
+
+      - name: Build
+        id: build
+        run: haxelib run lime build ios -release -nosign $BUILD_FLAGS
+
+      - name: Save hxcpp cache
+        if: steps.cache-hxcpp.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.HXCPP_COMPILE_CACHE }}
+          key: ${{ steps.cache-hxcpp.outputs.cache-primary-key }}
+
+      - name: Save partial hxcpp cache
+        if: always() && steps.cache-hxcpp.outputs.cache-hit != 'true' && (steps.build.outcome == 'failure' || steps.build.outcome == 'cancelled')
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.HXCPP_COMPILE_CACHE }}
+          key: hxcpp-ios-${{ env.CACHE_VERSION }}-${{ steps.refs.outputs.sdk }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Package IPA
+        run: |
+          APP=$(find export/release/ios/build -maxdepth 2 -type d -name '*.app' | head -n 1)
+          if [ -z "$APP" ]; then
+            echo "::error::No .app was produced"
+            exit 1
+          fi
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry FNF-Preview5.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: FNF-Preview5-iOS
+          path: FNF-Preview5.ipa
+          compression-level: 0
+          if-no-files-found: error

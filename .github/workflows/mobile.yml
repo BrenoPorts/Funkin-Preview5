@@ -2,17 +2,17 @@ name: Mobile Build
 
 on:
   push:
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
+    branches:
+      - '**'
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild everything instead of reusing an identical build
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-
-concurrency:
-  group: mobile-${{ github.ref }}
-  cancel-in-progress: true
 
 defaults:
   run:
@@ -45,8 +45,43 @@ env:
     -DNO_FEATURE_MOBILE_AGESIGNALS
 
 jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      digest: ${{ steps.plan.outputs.digest }}
+      android: ${{ steps.plan.outputs.android }}
+      ios: ${{ steps.plan.outputs.ios }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Look for an identical build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD: ${{ inputs.rebuild }}
+          HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+        run: |
+          git ls-tree -r HEAD | awk -F '\t' '$2 == ".github/workflows/mobile.yml" || $2 !~ /^(\.github|\.vscode|docs)\/|\.md$/' > build-inputs.txt
+          echo "keystore $HAS_KEYSTORE" >> build-inputs.txt
+          DIGEST=$(sha256sum build-inputs.txt | cut -d ' ' -f 1)
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          if [ "$REBUILD" = "true" ]; then
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" > releases.json
+          find_release() {
+            jq -r --arg digest "$DIGEST" --arg extension "$1" '[.[] | select((.body // "") | contains($digest)) | select(any(.assets[]; (.name | endswith($extension)) and .state == "uploaded")) | .tag_name][0] // ""' releases.json
+          }
+          echo "android=$(find_release .apk)" >> "$GITHUB_OUTPUT"
+          echo "ios=$(find_release .ipa)" >> "$GITHUB_OUTPUT"
+
   assets:
     name: Assets
+    needs: plan
+    if: needs.plan.outputs.android == '' || needs.plan.outputs.ios == ''
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -182,7 +217,8 @@ jobs:
 
   android:
     name: Android
-    needs: assets
+    needs: [plan, assets]
+    if: needs.plan.outputs.android == ''
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
@@ -387,11 +423,13 @@ jobs:
           name: FNF-Preview5-Android
           path: export/release/android/bin/app/build/outputs/apk/**/*.apk
           compression-level: 0
+          retention-days: 3
           if-no-files-found: error
 
   ios:
     name: iOS
-    needs: assets
+    needs: [plan, assets]
+    if: needs.plan.outputs.ios == ''
     runs-on: macos-26
     timeout-minutes: 300
     env:
@@ -532,4 +570,123 @@ jobs:
           name: FNF-Preview5-iOS
           path: FNF-Preview5.ipa
           compression-level: 0
+          retention-days: 3
           if-no-files-found: error
+
+  release:
+    name: Pre-release
+    needs: [plan, assets, android, ios]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.android.result == 'success' || needs.ios.result == 'success' || needs.plan.outputs.android != '' || needs.plan.outputs.ios != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: build-${{ github.run_number }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download Android build
+        if: needs.android.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: FNF-Preview5-Android
+          path: builds/android
+
+      - name: Download iOS build
+        if: needs.ios.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: FNF-Preview5-iOS
+          path: builds/ios
+
+      - name: Reuse identical builds
+        env:
+          ANDROID_TAG: ${{ needs.plan.outputs.android }}
+          IOS_TAG: ${{ needs.plan.outputs.ios }}
+        run: |
+          if [ -n "$ANDROID_TAG" ]; then
+            gh release download "$ANDROID_TAG" --pattern '*.apk' --dir builds/android
+          fi
+          if [ -n "$IOS_TAG" ]; then
+            gh release download "$IOS_TAG" --pattern '*.ipa' --dir builds/ios
+          fi
+
+      - name: Prepare files
+        env:
+          DIGEST: ${{ needs.plan.outputs.digest }}
+          ANDROID_TAG: ${{ needs.plan.outputs.android }}
+          IOS_TAG: ${{ needs.plan.outputs.ios }}
+        run: |
+          VERSION=$(sed -n 's/.* VERSION:String = "\([^"]*\)".*/\1/p' project.hxp | head -n 1)
+          SHORT_SHA=${GITHUB_SHA:0:7}
+          mkdir -p builds/android builds/ios dist
+          APK=$(find builds/android -type f -name '*.apk' | head -n 1)
+          IPA=$(find builds/ios -type f -name '*.ipa' | head -n 1)
+          if [ -n "$APK" ]; then mv "$APK" "dist/FNF-Preview5-$VERSION-$SHORT_SHA-Android.apk"; fi
+          if [ -n "$IPA" ]; then mv "$IPA" "dist/FNF-Preview5-$VERSION-$SHORT_SHA-iOS.ipa"; fi
+          {
+            echo "Commit: $GITHUB_SHA"
+            echo
+            echo '~~~~~~text'
+            git log -1 --format=%B
+            echo '~~~~~~'
+            echo
+            echo "| File | Size | SHA-256 |"
+            echo "| --- | --- | --- |"
+            for FILE in dist/*; do
+              echo "| $(basename "$FILE") | $(du -m "$FILE" | cut -f 1) MB | \`$(sha256sum "$FILE" | cut -d ' ' -f 1)\` |"
+            done
+            echo
+            if [ -z "$APK" ]; then echo "The Android build failed for this commit."; fi
+            if [ -z "$IPA" ]; then echo "The iOS build failed for this commit."; fi
+            if [ -n "$ANDROID_TAG" ]; then echo "Android is identical to $ANDROID_TAG."; fi
+            if [ -n "$IOS_TAG" ]; then echo "iOS is identical to $IOS_TAG."; fi
+            echo "The IPA is unsigned and needs to be sideloaded."
+            echo
+            echo "Build inputs: \`$DIGEST\`"
+          } > release-notes.md
+          echo "TITLE=FNF: Preview 5 $VERSION ($SHORT_SHA)" >> "$GITHUB_ENV"
+
+      - name: Publish pre-release
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --prerelease --title "$TITLE" --notes-file release-notes.md
+          else
+            gh release create "$TAG" dist/* --prerelease --target "$GITHUB_SHA" --title "$TITLE" --notes-file release-notes.md
+          fi
+
+  cleanup:
+    name: Cache cleanup
+    needs: [plan, assets, android, ios]
+    if: always() && (needs.android.result != 'skipped' || needs.ios.result != 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Remove outdated caches
+        run: |
+          prune() {
+            gh cache list --key "$1" --ref "$GITHUB_REF" --sort created_at --order desc --limit 100 --json id --jq ".[$2:][].id" | while read -r ID; do
+              gh cache delete "$ID" || true
+            done || true
+          }
+          prune hxcpp-android- 2
+          prune hxcpp-ios- 2
+          prune mobile-assets- 1
+          prune asset-store- 1
+          prune haxelib-Linux- 1
+          prune haxelib-macOS- 1
+          prune lime-android- 1
+          prune lime-ios- 1
+          prune gradle- 1
+          gh cache list --limit 100 --json key,sizeInBytes --jq '"| Cache | MB |", "| --- | --- |", (.[] | "| \(.key) | \(.sizeInBytes / 1048576 | floor) |")' >> "$GITHUB_STEP_SUMMARY"
